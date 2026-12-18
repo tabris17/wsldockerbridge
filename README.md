@@ -11,11 +11,11 @@ flowchart LR
     C -->|"docker.exe"| D["Windows Docker CLI"]
 ```
 
-1. **Check TCP port.** If port 2375 is not open, launch `wsl socat` to expose Docker's Unix socket on that port.
-2. **Listen on Named Pipe.** Accept clients on `\\.\pipe\docker_engine`, the pipe that Docker CLI on Windows expects.
-3. **Bridge requests.** Each incoming request is forwarded to the Docker Engine over TCP, and the response is sent back to the pipe client.
+1. **Check TCP port.** If port 2375 is not already open, launch `wsl socat` to expose Docker's Unix socket at `127.0.0.1:2375`.
+2. **Listen on Named Pipe.** Accept clients on `\\.\pipe\docker_engine`, the pipe that the Windows Docker CLI expects by default.
+3. **Stream the response.** Forward each incoming HTTP request to the Docker Engine over TCP, then **stream** the response back to the pipe in real time — writing the first chunk immediately to beat Docker CLI's aggressive connection timeout.
 
-A **response cache** handles Docker CLI's aggressive connect/disconnect pattern: if the CLI disconnects before the Docker daemon replies, the response is cached and delivered on the next connection.
+Docker CLI opens the named pipe, writes its request, and closes the connection immediately. It then reconnects and expects the previous response on the new connection. A **single-entry response cache** handles this: if the pipe client disconnects before streaming completes, the accumulated response is cached and delivered immediately (without touching TCP) on the next connection.
 
 ## Usage
 
@@ -25,11 +25,11 @@ wsldockerbridge.exe [-v] [port]
 
 | Argument | Description |
 |---|---|
-| `-v`, `--verbose` | Enable debug output to stderr |
+| `-v`, `--verbose` | Enable debug output to stderr (includes hex dumps) |
 | `-h`, `--help` | Print usage and exit |
 | `port` | TCP port for the Docker socket relay (default: `2375`) |
 
-The program runs in the foreground. Press **Ctrl+C** to stop.
+The program runs in the foreground. Press **Ctrl+C** to stop (socat is terminated automatically).
 
 ## Requirements
 
@@ -41,7 +41,7 @@ The program runs in the foreground. Press **Ctrl+C** to stop.
 ## Build
 
 ```bash
-# Configure and build (outputs to build/ directory)
+# Configure and build (outputs to out/ directory)
 cmake -B build && cmake --build build
 ```
 
