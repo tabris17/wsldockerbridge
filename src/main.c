@@ -4,19 +4,9 @@
  * Flow:
  *   1. Check TCP <port>, start wsl socat if needed.
  *   2. Accept clients on \\.\pipe\docker_engine.
- *   3. Each bridge thread:
- *      a) Try to deliver a previously-cached response first (fast path).
- *      b) Otherwise, read the request, forward it to the Docker Engine
- *         over TCP, then STREAM the response to the pipe as chunks
- *         arrive.  If the pipe client disconnects mid-stream, the
- *         remainder is collected and cached for the next retry.
- *
- * This model works around Docker CLI's behaviour of opening a named
- * pipe, writing a request, and quickly timing out before the WSL
- * Docker Engine can reply.  By writing the first response chunk to
- * the pipe immediately (rather than buffering the whole response),
- * we beat the CLI timeout on the first attempt whenever Docker
- * responds within the timeout window.
+ *   3. Each bridge thread reads one HTTP request, forwards it to Docker,
+ *      streams the response back, and closes the pipe.  The client opens
+ *      a new connection for each request — no keep-alive handling needed.
  *
  * Build:          cmake -B build && cmake --build build
  */
@@ -44,7 +34,7 @@
 #define SOCAT_STARTUP_RETRIES  30
 #define SOCAT_RETRY_DELAY_MS   500
 #define MAX_PIPE_INSTANCES     PIPE_UNLIMITED_INSTANCES
-#define DRAIN_TIMEOUT_MS       200       /* wait up to 200ms for more data */
+#define DRAIN_TIMEOUT_MS       200
 
 /* ================================================================== */
 /* Global state                                                       */
@@ -55,14 +45,6 @@ static HANDLE        g_socat_proc  = NULL;
 static HANDLE        g_ready_event = NULL;
 static DWORD         g_port        = DEFAULT_PORT;
 static int           g_verbose     = 0;
-
-/* ================================================================== */
-/* Response cache -- shared between bridge threads                      */
-/* ================================================================== */
-
-static CRITICAL_SECTION g_cache_lock;
-static BYTE            *g_cached_data = NULL;
-static DWORD            g_cached_len  = 0;
 
 /* ================================================================== */
 /* Logging                                                            */
@@ -79,7 +61,6 @@ static DWORD            g_cached_len  = 0;
 static void dump_data(const char *label, const BYTE *data, DWORD len)
 {
     if (!g_verbose || !data || len == 0) return;
-
     fprintf(stderr, "[-] --- %s (%lu bytes) ---\n", label, len);
     fwrite(data, 1, len, stderr);
     fprintf(stderr, "\n[-] --- end %s ---\n", label);
@@ -95,8 +76,6 @@ static int  parse_args(int argc, char **argv);
 static int  tcp_port_is_open(DWORD port);
 static int  start_socat(DWORD port);
 static void stop_socat(void);
-static void cache_put(BYTE *data, DWORD len);
-static int  cache_get(BYTE **data, DWORD *len);
 static DWORD WINAPI pipe_server_thread(LPVOID param);
 static DWORD WINAPI bridge_thread(LPVOID param);
 
@@ -194,46 +173,8 @@ static void stop_socat(void)
 }
 
 /* ================================================================== */
-/* Response cache                                                      */
-/* ================================================================== */
-
-static void cache_put(BYTE *data, DWORD len)
-{
-    EnterCriticalSection(&g_cache_lock);
-    free(g_cached_data);
-    g_cached_data = data;   /* takes ownership */
-    g_cached_len  = len;
-    LeaveCriticalSection(&g_cache_lock);
-    DBG("cache: stored %lu bytes", len);
-}
-
-/* Returns 1 on success (caller must free *data), 0 if empty. */
-static int cache_get(BYTE **data, DWORD *len)
-{
-    EnterCriticalSection(&g_cache_lock);
-    if (g_cached_data) {
-        *data = g_cached_data;
-        *len  = g_cached_len;
-        g_cached_data = NULL;
-        g_cached_len  = 0;
-        LeaveCriticalSection(&g_cache_lock);
-        DBG("cache: hit -- %lu bytes", *len);
-        return 1;
-    }
-    LeaveCriticalSection(&g_cache_lock);
-    return 0;
-}
-
-
-/* ================================================================== */
-/* Bridge thread                                                       */
-/*                                                                     */
-/* 1. Try to deliver a cached response (fast path for retries).        */
-/* 2. Read the HTTP request from the pipe.                             */
-/* 3. Forward to Docker Engine via TCP, then STREAM the response       */
-/*    back: recv each chunk and WriteFile it to the pipe immediately.   */
-/* 4. If the pipe client disconnects mid-stream, collect remaining     */
-/*    chunks and cache the full response for the next retry.           */
+/* Bridge thread — keeps pipe open for multiple HTTP keep-alive        */
+/* requests                                                             */
 /* ================================================================== */
 
 static DWORD WINAPI bridge_thread(LPVOID param)
@@ -244,198 +185,191 @@ static DWORD WINAPI bridge_thread(LPVOID param)
 
     DBG("[#%lu] bridge start", id);
 
-    /* ---- Fast path: deliver cached response ----------------------- */
-    {
-        BYTE  *cached = NULL;
-        DWORD  clen   = 0;
-        if (cache_get(&cached, &clen)) {
-            DBG("[#%lu] delivering cached response (%lu bytes)", id, clen);
-            dump_data("response (cached)", cached, clen);
-
-            DWORD nw = 0;
-            if (WriteFile(hPipe, cached, clen, &nw, NULL) && nw == clen) {
-                DBG("[#%lu] cached response delivered", id);
-                free(cached);
-                FlushFileBuffers(hPipe);
-                DisconnectNamedPipe(hPipe);
-                CloseHandle(hPipe);
-                return 0;
-            }
-
-            /* Delivery failed -- re-cache and fall through. */
-            DBG("[#%lu] cached delivery failed (err %lu), re-caching",
-                id, GetLastError());
-            cache_put(cached, clen);
-        }
-    }
-
-    /* ---- Read request from pipe ----------------------------------- */
-    BYTE *req_buf = (BYTE*)malloc(IO_BUF_SIZE);
-    if (!req_buf) goto fail;
-
-    DWORD req_len = 0;
-    {
-        /* Read initial data (Docker CLI sends the full request in one write). */
-        DWORD nr = 0;
-        if (!ReadFile(hPipe, req_buf, IO_BUF_SIZE, &nr, NULL) || nr == 0) {
-            DBG("[#%lu] no request data on pipe", id);
-            free(req_buf);
-            goto fail;
-        }
-        req_len = nr;
-        DBG("[#%lu] request: %lu bytes", id, req_len);
-        dump_data("request", req_buf, req_len);
-    }
-
-    /* ---- Connect to Docker Engine via TCP ------------------------- */
-    SOCKET sk = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (sk == INVALID_SOCKET) {
-        ERR("[#%lu] socket: %d", id, WSAGetLastError());
-        free(req_buf);
-        goto fail;
-    }
-
-    {
-        int nodelay = 1;
-        setsockopt(sk, IPPROTO_TCP, TCP_NODELAY,
-                   (const char *)&nodelay, sizeof(nodelay));
-
-        struct sockaddr_in a; memset(&a,0,sizeof(a));
-        a.sin_family=AF_INET; a.sin_port=htons((u_short)g_port);
-        a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
-        if (connect(sk,(struct sockaddr*)&a,sizeof(a)) == SOCKET_ERROR) {
-            ERR("[#%lu] connect: %d", id, WSAGetLastError());
-            free(req_buf); closesocket(sk);
-            goto fail;
-        }
-    }
-
-    DBG("[#%lu] TCP connected", id);
-
-    /* ---- Forward request to Docker Engine ------------------------- */
-    {
-        char *p = (char*)req_buf;
-        DWORD rem = req_len;
-        while (rem > 0) {
-            int s = send(sk, p, (int)(rem > INT_MAX ? INT_MAX : rem), 0);
-            if (s == SOCKET_ERROR) {
-                DBG("[#%lu] send error %d", id, WSAGetLastError());
-                free(req_buf); closesocket(sk);
-                goto fail;
-            }
-            p += s; rem -= (DWORD)s;
-        }
-    }
-    free(req_buf); req_buf = NULL;
-
-    DBG("[#%lu] request forwarded, streaming response", id);
-
-    /* ---- Stream: recv from TCP, write to pipe as data arrives ----- */
-    {
-        BYTE  *buf     = (BYTE*)malloc(IO_BUF_SIZE);
-        DWORD  cap     = IO_BUF_SIZE;
-        DWORD  total   = 0;
-        DWORD  written = 0;   /* bytes successfully delivered to pipe */
-        int    ok      = 1;   /* still delivering, or just collecting? */
-
-        if (!buf) { closesocket(sk); goto fail; }
-
-        /* First (blocking) recv. */
+    /* ---- Keep-alive loop: handle multiple requests on one pipe ---- */
+    for (;;) {
+        /* Read request from pipe. */
+        BYTE req_buf[IO_BUF_SIZE];
+        DWORD req_len = 0;
         {
-            int n = recv(sk, (char*)buf, (int)(cap - total), 0);
-            if (n <= 0) { free(buf); closesocket(sk); goto fail; }
-            total += (DWORD)n;
-            DBG("[#%lu] resp: initial %d bytes", id, n);
+            DWORD nr = 0;
+            if (!ReadFile(hPipe, req_buf, sizeof(req_buf), &nr, NULL)
+                || nr == 0) {
+                DBG("[#%lu] client closed pipe", id);
+                break;
+            }
+            req_len = nr;
+            DBG("[#%lu] request: %lu bytes", id, req_len);
+            dump_data("request", req_buf, req_len);
         }
 
-        /* Write first chunk to pipe immediately — beats the timeout. */
+        /* ---- Connect to Docker Engine via TCP --------------------- */
+        SOCKET sk = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (sk == INVALID_SOCKET) {
+            ERR("[#%lu] socket: %d", id, WSAGetLastError());
+            break;
+        }
         {
-            DWORD nw = 0;
-            if (WriteFile(hPipe, buf, total, &nw, NULL) && nw == total) {
-                written = total;
-            } else {
-                DBG("[#%lu] first write failed (err %lu), "
-                    "accumulating for cache", id, GetLastError());
-                ok = 0;
+            int nodelay = 1;
+            setsockopt(sk, IPPROTO_TCP, TCP_NODELAY,
+                       (const char *)&nodelay, sizeof(nodelay));
+            struct sockaddr_in a; memset(&a,0,sizeof(a));
+            a.sin_family=AF_INET; a.sin_port=htons((u_short)g_port);
+            a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+            if (connect(sk,(struct sockaddr*)&a,sizeof(a))
+                == SOCKET_ERROR) {
+                ERR("[#%lu] connect: %d", id, WSAGetLastError());
+                closesocket(sk);
+                break;
             }
         }
+        DBG("[#%lu] TCP connected", id);
 
-        /* Drain: read the rest, streaming to pipe as it arrives. */
+        /* ---- Forward request to Docker --------------------------- */
         {
-            u_long nb = 1;
-            ioctlsocket(sk, FIONBIO, &nb);
-
-            DWORD drain_start = GetTickCount();
-            for (;;) {
-                fd_set rfds;
-                struct timeval tv = {0, 50000};   /* 50 ms */
-                FD_ZERO(&rfds);
-                FD_SET(sk, &rfds);
-
-                int sel = select(0, &rfds, NULL, NULL, &tv);
-                if (sel == 0) {
-                    if (GetTickCount() - drain_start >= DRAIN_TIMEOUT_MS)
-                        break;
-                    continue;
+            char *p = (char*)req_buf;
+            DWORD rem = req_len;
+            while (rem > 0) {
+                int s = send(sk, p, (int)(rem > INT_MAX ? INT_MAX : rem), 0);
+                if (s == SOCKET_ERROR) {
+                    DBG("[#%lu] send error %d", id, WSAGetLastError());
+                    closesocket(sk);
+                    break;
                 }
-                if (sel < 0) break;
+                p += s; rem -= (DWORD)s;
+            }
+            if (rem > 0) break;  /* send failed */
+        }
 
-                /* Grow buffer if needed. */
-                if (total >= cap) {
-                    DWORD new_cap = cap * 2;
-                    if (new_cap > 16 * 1024 * 1024) break;
-                    BYTE *p = (BYTE*)realloc(buf, new_cap);
-                    if (!p) break;
-                    buf = p; cap = new_cap;
-                }
+        DBG("[#%lu] request forwarded", id);
 
-                int n = recv(sk, (char*)buf + total, (int)(cap - total), 0);
-                if (n <= 0) break;
+        /* ---- Stream response from Docker to pipe ----------------- */
+        int keep_alive = 0;
+        {
+            BYTE  *buf     = (BYTE*)malloc(IO_BUF_SIZE);
+            DWORD  cap     = IO_BUF_SIZE;
+            DWORD  total   = 0;
+            DWORD  written = 0;
+            int    ok      = 1;
+
+            if (!buf) { closesocket(sk); break; }
+
+            /* First (blocking) recv. */
+            {
+                int n = recv(sk, (char*)buf, (int)(cap - total), 0);
+                if (n <= 0) { free(buf); closesocket(sk); break; }
                 total += (DWORD)n;
-                DBG("[#%lu] resp: +%d bytes (total=%lu)", id, n, total);
-
-                /* Stream unwritten tail to pipe. */
-                if (ok) {
-                    DWORD nw = 0;
-                    if (WriteFile(hPipe, buf + written,
-                                  total - written, &nw, NULL)
-                        && nw == total - written) {
-                        written = total;
-                    } else {
-                        DBG("[#%lu] mid-stream write failed (err %lu), "
-                            "accumulating rest for cache", id, GetLastError());
-                        ok = 0;
-                    }
-                }
-
-                /* Reset timeout — still getting data. */
-                drain_start = GetTickCount();
+                DBG("[#%lu] resp: initial %d bytes", id, n);
             }
 
-            nb = 0;
-            ioctlsocket(sk, FIONBIO, &nb);
-        }
-        closesocket(sk);
+            /* Write first chunk to pipe immediately. */
+            {
+                DWORD nw = 0;
+                if (WriteFile(hPipe, buf, total, &nw, NULL)
+                    && nw == total) {
+                    written = total;
+                } else {
+                    DBG("[#%lu] first write failed (err %lu)",
+                        id, GetLastError());
+                    ok = 0;
+                }
+            }
 
-        DBG("[#%lu] response: %lu bytes total, %lu streamed, ok=%d",
-            id, total, written, ok);
-        dump_data("response", buf, total);
+            /* Drain the rest. */
+            {
+                u_long nb = 1;
+                ioctlsocket(sk, FIONBIO, &nb);
 
-        if (ok) {
-            DBG("[#%lu] response streamed successfully", id);
-            FlushFileBuffers(hPipe);
-            DisconnectNamedPipe(hPipe);
-            CloseHandle(hPipe);
+                DWORD drain_start = GetTickCount();
+                for (;;) {
+                    fd_set rfds;
+                    struct timeval tv = {0, 50000};
+                    FD_ZERO(&rfds);
+                    FD_SET(sk, &rfds);
+
+                    int sel = select(0, &rfds, NULL, NULL, &tv);
+                    if (sel == 0) {
+                        if (ok) {
+                            DWORD avail = 0;
+                            if (!PeekNamedPipe(hPipe, NULL, 0, NULL,
+                                               &avail, NULL)
+                                && GetLastError() == ERROR_BROKEN_PIPE) {
+                                DBG("[#%lu] pipe client disconnected", id);
+                                ok = 0;
+                            } else if (avail > 0
+                                       && GetTickCount() - drain_start
+                                          >= DRAIN_TIMEOUT_MS) {
+                                /* Client sent next request and no
+                                 * response data for 200ms — keep-
+                                 * alive loop-back. */
+                                DBG("[#%lu] keep-alive next request", id);
+                                keep_alive = 1;
+                                break;
+                            }
+                        }
+                        if (!ok && GetTickCount() - drain_start
+                                   >= DRAIN_TIMEOUT_MS)
+                            break;
+                        continue;
+                    }
+                    if (sel < 0) break;
+
+                    if (total >= cap) {
+                        DWORD new_cap = cap * 2;
+                        if (new_cap > 16 * 1024 * 1024) break;
+                        BYTE *p = (BYTE*)realloc(buf, new_cap);
+                        if (!p) break;
+                        buf = p; cap = new_cap;
+                    }
+
+                    int n = recv(sk, (char*)buf + total,
+                                 (int)(cap - total), 0);
+                    if (n <= 0) break;
+                    total += (DWORD)n;
+                    DBG("[#%lu] resp: +%d bytes (total=%lu)", id, n, total);
+
+                    if (ok) {
+                        DWORD nw = 0;
+                        if (WriteFile(hPipe, buf + written,
+                                      total - written, &nw, NULL)
+                            && nw == total - written) {
+                            written = total;
+                        } else {
+                            DBG("[#%lu] mid-stream write failed (err %lu)",
+                                id, GetLastError());
+                            ok = 0;
+                        }
+                    }
+                    drain_start = GetTickCount();
+                }
+
+                nb = 0;
+                ioctlsocket(sk, FIONBIO, &nb);
+            }
+            closesocket(sk);
+
+            DBG("[#%lu] response: %lu total, %lu streamed, ok=%d, ka=%d",
+                id, total, written, ok, keep_alive);
+            dump_data("response", buf, total);
+
+            if (!ok) {
+                free(buf);
+                break;  /* client disconnected — exit keep-alive loop */
+            }
+
             free(buf);
+
+            if (keep_alive)
+                continue;  /* loop back to read next request */
+
+            /* Docker closed the connection naturally (recv=0).
+             * Don't loop — wait a moment then disconnect. */
+            FlushFileBuffers(hPipe);
+            CloseHandle(hPipe);
             return 0;
         }
-
-        /* Delivery failed — cache the full accumulated response. */
-        DBG("[#%lu] caching full response (%lu bytes)", id, total);
-        cache_put(buf, total);
     }
 
-fail:
+    /* Client disconnected or error — clean up. */
     FlushFileBuffers(hPipe);
     DisconnectNamedPipe(hPipe);
     CloseHandle(hPipe);
@@ -511,10 +445,6 @@ int main(int argc, char **argv)
     if (parse_args(argc, argv) != 0) return 1;
 
     LOG("wsldockerbridge  port=%lu%s", g_port, g_verbose?" (verbose)":"");
-
-    /* Init response cache. */
-    InitializeCriticalSection(&g_cache_lock);
-
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2,2), &wsa)) { ERR("WSAStartup"); return 1; }
 
@@ -524,13 +454,12 @@ int main(int argc, char **argv)
     if (tcp_port_is_open(g_port))
         LOG("Port %lu already open, skipping socat.", g_port);
     else if (start_socat(g_port) != 0)
-        goto out_wsa;
+        goto out_socat;
 
     g_ready_event = CreateEventA(NULL, FALSE, FALSE, NULL);
     HANDLE hSrv = CreateThread(NULL, 0, pipe_server_thread, NULL, 0, NULL);
     if (!hSrv) { ERR("server thread"); goto out_socat; }
 
-    /* Wait until the pipe server thread has actually created the pipe. */
     {
         HANDLE handles[2] = { g_ready_event, hSrv };
         DWORD which = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
@@ -538,7 +467,6 @@ int main(int argc, char **argv)
             LOG("Ready.  %s  ->  127.0.0.1:%lu", PIPE_NAME, g_port);
             WaitForSingleObject(hSrv, INFINITE);
         }
-        /* else: thread exited before ready — error, clean up */
     }
 
     CloseHandle(hSrv);
@@ -546,10 +474,7 @@ int main(int argc, char **argv)
 
 out_socat:
     stop_socat();
-out_wsa:
     WSACleanup();
-    free(g_cached_data);
-    DeleteCriticalSection(&g_cache_lock);
     LOG("bye");
     return 0;
 }

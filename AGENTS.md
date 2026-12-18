@@ -4,7 +4,7 @@
 
 `wsldockerbridge` bridges the WSL Docker Engine's Unix domain socket to a Windows Named Pipe so that Windows-native Docker CLI can talk to Docker running inside WSL.
 
-**Flow:** WSL Docker (`/var/run/docker.sock`) → socat TCP bridge → localhost TCP port → Named Pipe (`\\.\pipe\docker_engine`) → Windows Docker CLI.
+**Flow:** WSL Docker (`/var/run/docker.sock`) → socat → localhost TCP port → Named Pipe (`\\.\pipe\docker_engine`) → Windows Docker CLI. Each pipe connection handles multiple HTTP requests via keep-alive; each request gets a fresh TCP connection to Docker.
 
 ## Architecture
 
@@ -17,27 +17,34 @@ flowchart LR
 
 ## Key Design Decisions
 
-### Streaming Response Delivery (The "Timeout" Problem)
+### Keep-Alive Aware Proxy
 
-Docker CLI's named-pipe behaviour is the reason this tool exists:
-1. Docker CLI opens the named pipe, writes the request, and immediately disconnects.
-2. The CLI has a short timeout waiting for a response; if the upstream Docker Engine takes too long, the CLI times out before the response arrives.
-3. On the next connection, the CLI re-sends the same request — expecting the prior response.
+The bridge handles Docker CLI's keep-alive behaviour on the named pipe:
+Docker CLI opens a pipe connection and keeps it alive across multiple
+HTTP requests (request→response, request→response, …). The bridge
+maintains one TCP connection per individual request (opening a fresh
+socket to Docker for each request, closing it after the response drains).
 
-The bridge solves this by **streaming** the response instead of buffering it:
+- Each pipe connection runs one **bridge thread** that loops: read request →
+  TCP connect → forward request → stream response back → detect the next
+  keep-alive request (via `PeekNamedPipe` + 200ms drain timeout) and loop
+  again, or disconnect.
+- No separate relay threads — all forwarding is inline within the bridge
+  thread's loop.
+- The first response chunk is written to the pipe immediately (blocking
+  recv→write) to beat Docker CLI's aggressive connection timeout.
+- After the initial chunk, the TCP socket switches to non-blocking mode
+  with a `select`-based drain loop that collects remaining data while
+  watching for the client's next request (keep-alive) or disconnection
+  (broken pipe).
+- The bridge is protocol-agnostic — it forwards raw bytes without HTTP
+  parsing or header injection.
 
-- After receiving the first chunk of the response from Docker (blocking `recv`), the bridge thread **immediately writes it to the pipe** before waiting for more data. As long as Docker responds within the CLI's timeout window, this first chunk lands on the pipe in time and the client gets its response on the first attempt.
-- The bridge then switches the socket to non-blocking mode and drains the remaining response data, streaming each additional chunk to the pipe as it arrives (checking every 50ms, up to `DRAIN_TIMEOUT_MS` = 200ms of silence before stopping).
-- If the pipe client disconnects mid-stream, the bridge switches to accumulation mode: it continues reading and buffering the response, then **caches** the complete accumulated data for the next retry.
-
-### Response Cache (The "Retry" Fallback)
-
-Even with streaming, the pipe client may still disconnect before the first chunk arrives (e.g. slow Docker Engine, or re-sending a request from a previous timeout). A single-entry cache bridges this gap:
-
-- Each bridge thread first checks the cache (**fast path**). If there's a cached response, it delivers it immediately without connecting to TCP.
-- If the fast-path delivery also fails, the response is re-cached and the thread falls through to the normal TCP flow.
-- After a successful streamed delivery, no caching occurs — the cache is only populated when a bridge thread couldn't finish delivering to the pipe.
-- The cache is guarded by `CRITICAL_SECTION g_cache_lock`.
+This avoids all the problems of an HTTP-aware approach:
+- No thread leaks from keep-alive — the bridge thread loops naturally on
+  the same pipe until the client disconnects.
+- No cache corruption from concurrent requests — each request gets its
+  own TCP connection to Docker.
 
 ### socat Lifecycle
 
@@ -49,15 +56,20 @@ Even with streaming, the pipe client may still disconnect before the first chunk
 
 ### Threading Model
 
-- **Main thread:** parses args, initialises Winsock and the response cache, starts socat (if needed), spawns the pipe server thread, waits for the server's `g_ready_event` (so it can print "Ready" after the pipe is actually created), then blocks on `WaitForSingleObject(hSrv, INFINITE)`.
+- **Main thread:** parses args, initialises Winsock, starts socat (if needed), spawns the pipe server thread, waits for the server's `g_ready_event` (so it can print "Ready" after the pipe is actually created), then blocks on `WaitForSingleObject(hSrv, INFINITE)`.
 - **Pipe server thread:** loops creating and accepting named-pipe clients with `MAX_PIPE_INSTANCES` (unlimited). For each accepted client, it spawns a detached **bridge thread** and immediately goes back to accepting.
-- **Bridge threads:** one per client connection. Each:
-  1. Checks the cache and tries to deliver a cached response (fast path).
-  2. Reads the HTTP request from the pipe.
-  3. Connects to the Docker Engine over TCP, forwards the request.
-  4. Receives the first chunk (blocking) and writes it to the pipe immediately.
-  5. Switches the socket to non-blocking and drains remaining data, streaming each chunk to the pipe.
-  6. If delivery fails at any point, accumulates the full response and caches it.
+- **Bridge threads:** one per pipe client. Each runs a keep-alive loop:
+  1. Read one HTTP request from the pipe (blocks until data arrives).
+  2. Open a fresh TCP connection to Docker (`localhost:<port>`), with `TCP_NODELAY`.
+  3. Forward the request to Docker over TCP.
+  4. Read the first response chunk (blocking `recv`) and write it to the pipe immediately.
+  5. Switch the TCP socket to non-blocking mode, then enter a `select`-based drain loop:
+     - Collect any further response data from TCP and stream it to the pipe.
+     - Every 50ms idle, check if the client has sent the next request (`PeekNamedPipe` with `DRAIN_TIMEOUT_MS`=200ms of no TCP data) — if so, set `keep_alive=1` and break the drain loop.
+     - If the pipe is broken (client disconnected), set `ok=0` and exit.
+     - If `recv` returns 0 (Docker closed the connection), exit the drain loop naturally.
+  6. If `keep_alive`, loop back to step 1 to read the next request on the same pipe.
+  7. If Docker closed (`recv==0`) or client disconnected, flush the pipe, close it, and exit the thread.
 
 All threads are detached (handles closed after creation). The global `g_running` flag (interlocked) signals shutdown; the Ctrl-C handler sets it, signals `g_ready_event` (to unblock main if it's waiting), and pokes the pipe to unblock the accept loop.
 
@@ -67,11 +79,11 @@ All threads are detached (handles closed after creation). The global `g_running`
 |---|---|---|
 | `DEFAULT_PORT` | 2375 | Default TCP port for socat |
 | `PIPE_NAME` | `\\.\pipe\docker_engine` | Named pipe path |
-| `IO_BUF_SIZE` | 64 KB | Buffer for request/response I/O |
+| `IO_BUF_SIZE` | 64 KB | Buffer for relay I/O |
 | `SOCAT_STARTUP_RETRIES` | 30 | Max polls for socat ready |
 | `SOCAT_RETRY_DELAY_MS` | 500 | Delay between socat polls |
 | `MAX_PIPE_INSTANCES` | `PIPE_UNLIMITED_INSTANCES` | Max concurrent pipe clients |
-| `DRAIN_TIMEOUT_MS` | 200 | Max wait for additional response data |
+| `DRAIN_TIMEOUT_MS` | 200 | Idle threshold before detecting keep-alive next request |
 
 ## Build
 
